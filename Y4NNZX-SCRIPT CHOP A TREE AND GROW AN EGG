@@ -1,0 +1,770 @@
+
+
+
+
+--[[ TP button + Auto-Bat toggle + CARRY HOVER (faster + smoother)
+     - Pickup fruit → hover at HOVER_HEIGHT, drifting fast to target
+     - HOVER_DEADBAND: no constant re-jump, looks like floating
+     - No fruit + click → teleport
+     - Bat button → auto-equip + swing when enemy near ]]
+
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local RunService       = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+for _, g in ipairs(playerGui:GetChildren()) do
+    if g:IsA("ScreenGui") and g.Name == "TPButton" then g:Destroy() end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "TPButton"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 2147483647
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+-- ===== config =====
+local TARGET = Vector3.new(81.41, 3.22, 0.03)
+
+local DIP_Y        = 30.00
+local TWEEN_SPEED  = 120
+local MIN_DURATION = 0.1
+local RISE_OFFSET  = 20
+local COOLDOWN_TIME = 1.0
+
+-- CARRY HOVER config
+local HOVER_HEIGHT    = 25      -- float height
+local HOVER_DEADBAND  = 1.0     -- don't jump unless below HOVER_HEIGHT-this (creates float feel)
+local CARRY_WALKSPEED = 150     -- FASTER across map (was 90)
+local HOVER_STOP_DIST = 10
+local CARRY_STOP_DIST = 5
+local CARRY_TIMEOUT   = 25
+
+local BAT_RADIUS         = 8
+local BAT_POLL           = 0.15
+local BAT_SWING_COOLDOWN = 0.5
+local BAT_NAME           = "Bat"
+
+local DEBUG = true
+local function dbg(...) if DEBUG then print("[TP]", ...) end end
+
+local SIZE = 44
+local POS_X = 30
+local POS_Y = 120
+
+-- ===== TP button =====
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.fromOffset(SIZE, SIZE)
+btn.Position = UDim2.fromOffset(POS_X, POS_Y)
+btn.BackgroundColor3 = Color3.fromRGB(96, 140, 255)
+btn.BorderSizePixel = 0
+btn.AutoButtonColor = false
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 18
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Text = "📍"
+btn.Parent = gui
+Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+local stroke = Instance.new("UIStroke", btn)
+stroke.Color = Color3.fromRGB(255, 255, 255); stroke.Thickness = 1; stroke.Transparency = 0.6
+
+local hue = 0
+local rainbowEnabled = true
+RunService.RenderStepped:Connect(function(dt)
+    if not rainbowEnabled then return end
+    hue = (hue + dt * 0.35) % 1
+    btn.BackgroundColor3 = Color3.fromHSV(hue, 0.65, 1)
+end)
+
+-- ===== Bat button =====
+local batBtn = Instance.new("TextButton")
+batBtn.Size = UDim2.fromOffset(SIZE, SIZE)
+batBtn.Position = UDim2.fromOffset(POS_X, POS_Y + 55)
+batBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+batBtn.BorderSizePixel = 0
+batBtn.AutoButtonColor = false
+batBtn.Font = Enum.Font.GothamBold
+batBtn.TextSize = 20
+batBtn.TextColor3 = Color3.new(1, 1, 1)
+batBtn.Text = "⚔️"
+batBtn.Parent = gui
+Instance.new("UICorner", batBtn).CornerRadius = UDim.new(1, 0)
+local stroke2 = Instance.new("UIStroke", batBtn)
+stroke2.Color = Color3.fromRGB(255, 255, 255); stroke2.Thickness = 1; stroke2.Transparency = 0.6
+
+-- ===== teleport helpers =====
+local function tweenCF(hrp, goalCF, duration)
+    local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = goalCF })
+    local done = false
+    local conn = tween.Completed:Connect(function(s)
+        if s == Enum.PlaybackState.Completed then done = true end
+    end)
+    tween:Play()
+    while not done do
+        if not hrp.Parent then
+            tween:Cancel()
+            if conn then conn:Disconnect() end
+            return false
+        end
+        task.wait(0.03)
+    end
+    if conn then conn:Disconnect() end
+    return true
+end
+
+local function teleportTo(target, travelY)
+    local char = player.Character
+    if not char then return false, "no character" end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false, "no HRP" end
+    local startCF  = hrp.CFrame
+    local startPos = startCF.Position
+    local rot      = startCF - startPos
+    hrp.Anchored = true
+
+    local upPos  = Vector3.new(startPos.X, travelY, startPos.Z)
+    local upDist = (upPos - startPos).Magnitude
+    if upDist > 0.5 then
+        local upDur = math.max(MIN_DURATION, upDist / TWEEN_SPEED)
+        if not tweenCF(hrp, CFrame.new(upPos) * rot, upDur) then
+            hrp.Anchored = false
+            return false, "lost char (1)"
+        end
+    end
+
+    local flatTarget = Vector3.new(target.X, travelY, target.Z)
+    local flatVec    = flatTarget - upPos
+    local flatDist   = flatVec.Magnitude
+    local nearPos
+    if flatDist <= RISE_OFFSET + 1 then
+        nearPos = upPos
+    else
+        nearPos = flatTarget - flatVec.Unit * RISE_OFFSET
+    end
+
+    local slideDist = (nearPos - upPos).Magnitude
+    if slideDist > 0.5 then
+        local slideDur = math.max(MIN_DURATION, slideDist / TWEEN_SPEED)
+        if not tweenCF(hrp, CFrame.new(nearPos) * rot, slideDur) then
+            hrp.Anchored = false
+            return false, "lost char (2)"
+        end
+    end
+
+    local dropPos  = Vector3.new(nearPos.X, target.Y, nearPos.Z)
+    local dropDist = (dropPos - nearPos).Magnitude
+    if dropDist > 0.5 then
+        local dropDur = math.max(MIN_DURATION, dropDist / TWEEN_SPEED)
+        if not tweenCF(hrp, CFrame.new(dropPos) * rot, dropDur) then
+            hrp.Anchored = false
+            return false, "lost char (3)"
+        end
+    end
+
+    local goalCF    = CFrame.new(target) * rot
+    local finalDist = (target - dropPos).Magnitude
+    if finalDist > 0.5 then
+        local finalDur = math.max(MIN_DURATION, finalDist / TWEEN_SPEED)
+        if not tweenCF(hrp, goalCF, finalDur) then
+            hrp.Anchored = false
+            return false, "lost char (4)"
+        end
+    end
+
+    if hrp.Parent then hrp.CFrame = goalCF; hrp.Anchored = false end
+    return true
+end
+
+-- ===== CARRY HOVER — smooth infinite jump with deadband =====
+local carryingNow = false
+local function startCarryHover(reason)
+    if carryingNow then return end
+    local char = player.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return end
+
+    carryingNow = true
+    rainbowEnabled = false
+    btn.Text = "🕊️"
+    btn.BackgroundColor3 = Color3.fromRGB(100, 180, 255)
+
+    local originalSpeed = hum.WalkSpeed
+    local originalJP    = hum.JumpPower
+    local originalUseJP = hum.UseJumpPower
+
+    hum.UseJumpPower = true
+    hum.WalkSpeed    = CARRY_WALKSPEED
+
+    dbg("HOVER start — height "..HOVER_HEIGHT.." speed "..CARRY_WALKSPEED)
+
+    task.spawn(function()
+        local startTime  = os.clock()
+        local lastLog    = 0
+        local lastMoveTo = 0
+        local lowY = 999
+
+        while char.Parent and hum.Parent do
+            task.wait(0.03)   -- faster loop for smoother feel
+
+            if not char:FindFirstChild("CarriedFruit") then
+                dbg("fruit lost — abort")
+                break
+            end
+
+            local y = hrp.Position.Y
+            local distToTarget = (hrp.Position - TARGET).Magnitude
+
+            if distToTarget <= HOVER_STOP_DIST then
+                dbg(string.format("close (%.1f) — descending", distToTarget))
+                break
+            end
+
+            if y < lowY then lowY = y end
+
+            -- HOVER: only jump if we've dropped below deadband
+            -- this creates the smooth float — no constant re-jumping
+            if y < HOVER_HEIGHT - HOVER_DEADBAND then
+                local gap = HOVER_HEIGHT - y
+                local neededV = math.sqrt(2 * 196.2 * gap)
+                hum.JumpPower = math.clamp(neededV, 30, 300)
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+
+            -- MoveTo every 0.1s
+            if os.clock() - lastMoveTo > 0.1 then
+                lastMoveTo = os.clock()
+                hum:MoveTo(TARGET)
+            end
+
+            if os.clock() - startTime > CARRY_TIMEOUT then
+                dbg("TIMEOUT")
+                break
+            end
+
+            if os.clock() - lastLog > 1 then
+                lastLog = os.clock()
+                dbg(string.format("hover Y=%.1f (low %.1f) dist=%.1f", y, lowY, distToTarget))
+                lowY = 999
+            end
+        end
+
+        -- walk remaining distance
+        while char.Parent and hum.Parent do
+            task.wait(0.1)
+            local dist = (hrp.Position - TARGET).Magnitude
+            if dist <= CARRY_STOP_DIST then
+                dbg(string.format("arrived (dist %.1f)", dist))
+                break
+            end
+            hum:MoveTo(TARGET)
+            if os.clock() - startTime > CARRY_TIMEOUT then break end
+        end
+
+        if hum.Parent then
+            hum.WalkSpeed    = originalSpeed
+            hum.JumpPower    = originalJP
+            hum.UseJumpPower = originalUseJP
+        end
+        carryingNow = false
+        if btn.Parent then
+            btn.Text = "📍"
+            btn.BackgroundColor3 = Color3.fromRGB(96, 140, 255)
+        end
+        rainbowEnabled = true
+    end)
+end
+
+-- ===== manual click =====
+local cooldown = false
+local function doTeleportOrHover(reason)
+    if cooldown then return end
+    local char = player.Character
+    if char and char:FindFirstChild("CarriedFruit") then
+        startCarryHover(reason)
+        return
+    end
+    cooldown = true
+    dbg("=== DO TELEPORT —", reason or "click")
+    rainbowEnabled = false
+    btn.Text = "…"
+    btn.BackgroundColor3 = Color3.fromRGB(120, 120, 120)
+    local okTp, errTp = teleportTo(TARGET, DIP_Y)
+    if okTp then
+        btn.Text = "✔"
+        btn.BackgroundColor3 = Color3.fromRGB(52, 199, 89)
+    else
+        btn.Text = "✖"
+        btn.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
+        warn("TP failed:", errTp)
+    end
+    task.wait(COOLDOWN_TIME)
+    if btn.Parent then btn.Text = "📍" end
+    rainbowEnabled = true
+    cooldown = false
+end
+
+btn.MouseButton1Click:Connect(function() doTeleportOrHover("click") end)
+
+-- ===== auto pickup =====
+local function attachChar(char)
+    dbg("watching Character for CarriedFruit:", char.Name)
+    char.ChildAdded:Connect(function(inst)
+        if inst.Name == "CarriedFruit" then
+            dbg("TRUE PICKUP — starting CARRY HOVER")
+            startCarryHover("pickup: CarriedFruit")
+        end
+    end)
+end
+player.CharacterAdded:Connect(attachChar)
+if player.Character then attachChar(player.Character) end
+
+-- ===== auto-bat =====
+local batActive = false
+local lastSwing = 0
+local function isHoldingFruit(char) return char and char:FindFirstChild("CarriedFruit") ~= nil end
+
+local function findEnemyNear(hrp)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local ehrp = p.Character:FindFirstChild("HumanoidRootPart")
+            local ehum = p.Character:FindFirstChildOfClass("Humanoid")
+            if ehrp and ehum and ehum.Health > 0 then
+                local d = (ehrp.Position - hrp.Position).Magnitude
+                if d <= BAT_RADIUS then return p, ehrp, d end
+            end
+        end
+    end
+    return nil
+end
+
+local function equipBat()
+    local char = player.Character
+    if not char then return nil end
+    local held = char:FindFirstChild(BAT_NAME)
+    if held and held:IsA("Tool") then return held end
+    local bp = player:FindFirstChildOfClass("Backpack")
+    if not bp then return nil end
+    local tool = bp:FindFirstChild(BAT_NAME)
+    if not tool then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil end
+    local ok = pcall(function() hum:EquipTool(tool) end)
+    if ok then return tool end
+    return nil
+end
+
+task.spawn(function()
+    while true do
+        task.wait(BAT_POLL)
+        if not batActive then continue end
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp then continue end
+        if isHoldingFruit(char) then continue end
+        local enemy, ehrp, dist = findEnemyNear(hrp)
+        if enemy then
+            local now = os.clock()
+            if now - lastSwing >= BAT_SWING_COOLDOWN then
+                local bat = equipBat()
+                if bat then
+                    task.wait(0.05)
+                    pcall(function() bat:Activate() end)
+                    lastSwing = now
+                    dbg(string.format("bat swing at %s (dist %.1f)", enemy.Name, dist))
+                end
+            end
+        end
+    end
+end)
+
+batBtn.MouseButton1Click:Connect(function()
+    batActive = not batActive
+    batBtn.BackgroundColor3 = batActive and Color3.fromRGB(52, 199, 89) or Color3.fromRGB(200, 60, 60)
+    dbg("auto-bat " .. (batActive and "ON" or "OFF"))
+end)
+
+print("[TP] Loaded. HOVER: speed="..CARRY_WALKSPEED.." height="..HOVER_HEIGHT.." deadband="..HOVER_DEADBAND)
+
+--[[ Small draggable UI + IY-style tpwalk / noclip / infjump + server hop
+     Executor LocalScript — auto re-loads after server hop ]]
+
+-- ============================================================
+-- AUTO RELOAD ON TELEPORT (put this at the VERY TOP)
+-- ============================================================
+local SOURCE = (debug.info and debug.info(1, "s")) or nil
+-- Fallback: if your executor supports it, we can read the full script source:
+if not SOURCE and typeof(getscriptbytecode) == "function" then
+    local sc = getscriptbytecode and getscriptbytecode()
+    if sc then SOURCE = sc end
+end
+
+local function queueAfterTeleport()
+    if typeof(queue_on_teleport) == "function" and SOURCE then
+        pcall(queue_on_teleport, SOURCE)
+    elseif typeof(syn) == "table" and typeof(syn.queue_on_teleport) == "function" and SOURCE then
+        pcall(syn.queue_on_teleport, SOURCE)
+    elseif typeof(queueonteleport) == "function" and SOURCE then
+        pcall(queueonteleport, SOURCE)
+    end
+end
+queueAfterTeleport()
+-- ============================================================
+
+print("[UI] script started")
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local TweenService     = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService  = game:GetService("TeleportService")
+local HttpService      = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+if not player then warn("[UI] LocalPlayer nil — must be a LocalScript") return end
+
+local playerGui
+for i = 1, 30 do
+	playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if playerGui then break end
+	task.wait(0.1)
+end
+if not playerGui then warn("[UI] no PlayerGui") return end
+
+local ok, err = pcall(function()
+
+-- ============ CONFIG ============
+local TPWALK_SPEED = 1.5
+
+local C = {
+	bg     = Color3.fromRGB(24, 24, 30),
+	panel  = Color3.fromRGB(34, 34, 42),
+	accent = Color3.fromRGB(96, 140, 255),
+	text   = Color3.fromRGB(236, 236, 245),
+	dim    = Color3.fromRGB(150, 150, 165),
+	busy   = Color3.fromRGB(70, 70, 84),
+	iosOff = Color3.fromRGB(58, 58, 60),
+	iosOn  = Color3.fromRGB(52, 199, 89),
+	knob   = Color3.fromRGB(255, 255, 255),
+}
+
+local function create(class, props, parent)
+	local inst = Instance.new(class)
+	for k, v in next, props do inst[k] = v end
+	inst.Parent = parent
+	return inst
+end
+local function corner(parent, r)
+	create("UICorner", { CornerRadius = UDim.new(0, r or 8) }, parent)
+end
+
+for _, g in ipairs(playerGui:GetChildren()) do
+	if g:IsA("ScreenGui") and g.Name == "SmallUI" then g:Destroy() end
+end
+
+local gui = create("ScreenGui", {
+	Name = "SmallUI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 2147483647,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	Enabled = true,
+}, playerGui)
+
+local W, H = 140, 92
+local SPAWN_X, SPAWN_Y = 60, 90
+
+local frame = create("Frame", {
+	Size = UDim2.fromOffset(W, H),
+	Position = UDim2.fromOffset(SPAWN_X, SPAWN_Y),
+	BackgroundColor3 = C.bg,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+	Visible = false,
+	ZIndex = 2,
+}, gui)
+corner(frame, 10)
+
+-- ============ TITLE BAR ============
+local titleBar = create("Frame", {
+	Size = UDim2.new(1, 0, 0, 24),
+	BackgroundColor3 = C.panel,
+	BorderSizePixel = 0,
+	ZIndex = 3,
+}, frame)
+corner(titleBar, 10)
+
+create("TextLabel", {
+	Size = UDim2.new(1, -34, 1, 0),
+	Position = UDim2.fromOffset(10, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold, TextSize = 11,
+	TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "Menu", ZIndex = 4,
+}, titleBar)
+
+local closeBtn = create("TextButton", {
+	Size = UDim2.fromOffset(18, 18),
+	Position = UDim2.new(1, -22, 0.5, -9),
+	BackgroundColor3 = Color3.fromRGB(52, 52, 62),
+	Text = "✕", TextColor3 = C.text,
+	Font = Enum.Font.GothamBold, TextSize = 10,
+	AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 4,
+}, titleBar)
+corner(closeBtn, 5)
+
+local content = create("Frame", {
+	Size = UDim2.new(1, -12, 1, -32),
+	Position = UDim2.fromOffset(6, 28),
+	BackgroundTransparency = 1, ZIndex = 3,
+}, frame)
+
+-- ============ MOVEMENT ============
+local movement = {
+	enabled = false,
+	originalCollide = {},
+}
+
+local function getChar()
+	local c = player.Character
+	if not c then return nil end
+	return c, c:FindFirstChildWhichIsA("Humanoid"), c:FindFirstChild("HumanoidRootPart")
+end
+
+local function applyNoclip(chr)
+	for _, d in ipairs(chr:GetDescendants()) do
+		if d:IsA("BasePart") then
+			if movement.originalCollide[d] == nil then
+				movement.originalCollide[d] = d.CanCollide
+			end
+			d.CanCollide = false
+		end
+	end
+end
+
+local function restoreMovement()
+	for part, val in next, movement.originalCollide do
+		if part and part.Parent then part.CanCollide = val end
+	end
+	movement.originalCollide = {}
+end
+
+local tpwalkThread
+
+local function startTpwalk()
+	if tpwalkThread then return end
+	movement.enabled = true
+	tpwalkThread = task.spawn(function()
+		local hb = RunService.Heartbeat
+		while movement.enabled do
+			local chr, hum = getChar()
+			if chr and hum and hum.Parent then
+				hum.PlatformStand = false
+				hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
+				applyNoclip(chr)
+				if hum.MoveDirection.Magnitude > 0 then
+					chr:TranslateBy(hum.MoveDirection * TPWALK_SPEED)
+				end
+			end
+			hb:Wait()
+		end
+	end)
+end
+
+local function stopTpwalk()
+	movement.enabled = false
+	tpwalkThread = nil
+	restoreMovement()
+end
+
+UserInputService.JumpRequest:Connect(function()
+	if not movement.enabled then return end
+	local _, hum = getChar()
+	if hum and hum.Health > 0 then
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end)
+
+player.CharacterAdded:Connect(function()
+	task.wait(0.1)
+	if movement.enabled then
+		local chr = player.Character
+		if chr then applyNoclip(chr) end
+	end
+end)
+
+-- ============ IPHONE-STYLE TOGGLE ============
+local toggleRow = create("Frame", {
+	Size = UDim2.new(1, 0, 0, 32),
+	Position = UDim2.fromOffset(0, 0),
+	BackgroundColor3 = C.panel, BorderSizePixel = 0, ZIndex = 4,
+}, content)
+corner(toggleRow, 7)
+
+local TRACK_W, TRACK_H = 38, 22
+local KNOB_SIZE = 18
+local KNOB_OFF_X = 2
+local KNOB_ON_X  = TRACK_W - KNOB_SIZE - 2
+
+local track = create("TextButton", {
+	Size = UDim2.fromOffset(TRACK_W, TRACK_H),
+	Position = UDim2.new(0.5, -TRACK_W/2, 0.5, -TRACK_H/2),
+	BackgroundColor3 = C.iosOff,
+	Text = "",
+	AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 5,
+}, toggleRow)
+corner(track, TRACK_H / 2)
+
+local knob = create("Frame", {
+	Size = UDim2.fromOffset(KNOB_SIZE, KNOB_SIZE),
+	Position = UDim2.fromOffset(KNOB_OFF_X, 2),
+	BackgroundColor3 = C.knob,
+	BorderSizePixel = 0, ZIndex = 6,
+}, track)
+corner(knob, KNOB_SIZE / 2)
+
+local switchOn = false
+track.MouseButton1Click:Connect(function()
+	switchOn = not switchOn
+	if switchOn then startTpwalk() else stopTpwalk() end
+
+	TweenService:Create(knob, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Position = UDim2.fromOffset(switchOn and KNOB_ON_X or KNOB_OFF_X, 2),
+	}):Play()
+	TweenService:Create(track, TweenInfo.new(0.18), {
+		BackgroundColor3 = switchOn and C.iosOn or C.iosOff,
+	}):Play()
+end)
+
+-- ============ SERVER HOP ============
+local hopBtn = create("TextButton", {
+	Size = UDim2.new(1, 0, 0, 22),
+	Position = UDim2.fromOffset(0, 38),
+	BackgroundColor3 = C.panel,
+	Text = "Server Hop", TextColor3 = C.dim,
+	Font = Enum.Font.GothamMedium, TextSize = 10,
+	AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 4,
+}, content)
+corner(hopBtn, 5)
+
+local hopping = false
+local function fetchPublicServers()
+	local okReq, res = pcall(function()
+		return HttpService:RequestAsync({
+			Url = ("https://games.roblox.com/v1/games/%d/servers/Public?limit=100&excludeFullGames=true"):format(game.PlaceId),
+			Method = "GET",
+		})
+	end)
+	if not okReq or not res or not res.Success then return nil end
+	local okJson, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+	if not okJson or type(data) ~= "table" or type(data.data) ~= "table" then return nil end
+	local list = {}
+	for _, s in ipairs(data.data) do
+		if type(s.id) == "string" and s.id ~= game.JobId
+			and (s.playing or 0) < (s.maxPlayers or 0) then
+			table.insert(list, s.id)
+		end
+	end
+	return list
+end
+
+local function doHop()
+	if hopping then return end
+	hopping = true
+	hopBtn.Text = "Hopping…"
+	hopBtn.BackgroundColor3 = C.busy
+	task.spawn(function()
+		local servers = fetchPublicServers()
+		if servers and #servers > 0 then
+			local jobId = servers[math.random(1, #servers)]
+			local okTp = pcall(function()
+				TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, player)
+			end)
+			if okTp then return end
+		end
+		pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
+	end)
+	task.wait(3)
+	hopping = false
+	if hopBtn.Parent then
+		hopBtn.Text = "Server Hop"
+		hopBtn.BackgroundColor3 = C.panel
+	end
+end
+hopBtn.MouseButton1Click:Connect(doHop)
+
+-- ============ DRAGGING ============
+local function makeDraggable(target, handle)
+	local dragging, startPos, startMouse
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, startPos, startMouse = true, target.Position, input.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - startMouse
+			target.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+makeDraggable(frame, titleBar)
+
+-- ============ OPEN BUTTON ============
+local toggleBtn = create("TextButton", {
+	Size = UDim2.fromOffset(82, 26),
+	Position = UDim2.fromOffset(SPAWN_X, SPAWN_Y),
+	BackgroundColor3 = C.accent,
+	Text = "☰", TextColor3 = Color3.new(1,1,1),
+	Font = Enum.Font.GothamBold, TextSize = 14,
+	AutoButtonColor = false, BorderSizePixel = 0,
+	Visible = true, ZIndex = 100,
+}, gui)
+corner(toggleBtn, 6)
+makeDraggable(toggleBtn, toggleBtn)
+
+local isOpen = false
+local function setOpen(open)
+	if open == isOpen then return end
+	isOpen = open
+	if open then
+		frame.Visible = true
+		frame.Size = UDim2.fromOffset(W, 0)
+		TweenService:Create(frame,
+			TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+			{ Size = UDim2.fromOffset(W, H) }):Play()
+	else
+		local t = TweenService:Create(frame,
+			TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+			{ Size = UDim2.fromOffset(W, 0) })
+		t.Completed:Connect(function()
+			if not isOpen then frame.Visible = false end
+		end)
+		t:Play()
+	end
+end
+
+toggleBtn.MouseButton1Click:Connect(function() setOpen(not isOpen) end)
+closeBtn.MouseButton1Click:Connect(function() setOpen(false) end)
+
+print("[UI] built successfully")
+
+end)
+
+if not ok then warn("[UI] ERROR: " .. tostring(err)) end
